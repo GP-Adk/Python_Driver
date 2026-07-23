@@ -1,0 +1,1615 @@
+#!/usr/bin/python3
+
+import os
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+
+# ==================================================
+# ENVIRONMENT
+# ==================================================
+
+accurt_python_driver_path = os.environ.get("ACCURT_PYTHON_DRIVER_PATH")
+
+if accurt_python_driver_path is None:
+    accurt_python_driver_path = os.getcwd()
+    os.environ["ACCURT_PYTHON_DRIVER_PATH"] = accurt_python_driver_path
+
+os.environ["PATH"] = (
+    os.environ.get("PATH", "")
+    + os.pathsep
+    + accurt_python_driver_path
+)
+
+sys.path.insert(1, accurt_python_driver_path)
+
+
+from ConfigFileTypeEnum import ConfigFileType
+from ConfigFile import MainConfigFile, MaterialConfigFile
+from MaterialEnum import Material
+from utils import clone, run_accurt, read_IOPs, read_radiance, read_irradiance
+from utils import *
+
+
+# ==================================================
+# USER SETTINGS
+# ==================================================
+
+template_config_name = "default"
+
+INPUT_FILE = "Input_batch_15.txt"
+
+OUTPUT_FINAL_CSV = "final_atmosphere_ocean_dataset_batch_15_of_15.csv"
+OUTPUT_RADIANCE_CSV = "radiance_raw_batch_15_of_15.csv"
+OUTPUT_IRRADIANCE_CSV = "irradiance_raw_batch_15_of_15.csv"
+
+# Global numbering for this batch.
+# Batch 1 starts with case 1. For later batches, change CASE_START to
+# one greater than the final case number from the preceding batch.
+BATCH_NUMBER = 15
+CASE_START = 14477
+
+# Use None for all rows, or an integer such as 4 for testing.
+N_CASES_OVERRIDE = None
+
+#SZA_list = [0, 10, 20, 30, 40, 50, 60, 70]
+SZA_list = [0, 10, 20, 70]
+VZA_list = [0]
+RAZ_list = [np.nan]
+
+wavelengths = [410, 443, 486, 551, 671, 745]
+
+SOURCE_TYPE = "constant_one"
+
+TOA_DEPTH = 0.0
+ABOVE_SURFACE_DEPTH = 99999.999
+BELOW_SURFACE_DEPTH = 0.0001
+
+NORMAL_LOWER_DEPTHS = "100"
+BLACK_LOWER_DEPTHS = "0.001 100"
+
+AEROSOL_LAYER_NUMBER_MATLAB = 14
+REFERENCE_VOLUME_FRACTION = 1.0e-11
+
+# Zero-based input columns.
+# Column 12 = AOD865
+# Column 14 = FMF
+# Column 15 = RH
+# Column 16 = chlorophyll
+# Column 17 = mineral
+# Column 18 = CDOM
+AOD_865_COLUMN = 11
+FMF_COLUMN = 13
+RH_COLUMN = 14
+CHL_COLUMN = 15
+MINERAL_COLUMN = 16
+CDOM_COLUMN = 17
+
+
+# ==================================================
+# GENERAL HELPERS
+# ==================================================
+
+def get_material_enum(*candidate_names):
+    for name in candidate_names:
+        if hasattr(Material, name):
+            return getattr(Material, name)
+
+    raise AttributeError(
+        "Material enum not found. Tried: {0}".format(candidate_names)
+    )
+
+
+MATERIAL_AEROSOLS = get_material_enum("AEROSOLS")
+MATERIAL_PURE_WATER = get_material_enum("PURE_WATER")
+MATERIAL_CCRR = get_material_enum("WATER_IMPURITY_CCRR")
+MATERIAL_VACUUM = get_material_enum("VACUUM")
+
+
+def update_main_config(clone_config_name, tags):
+    main_config_file = MainConfigFile(
+        template_config_name,
+        clone_config_name,
+    )
+    main_config_file.updateTags(tags)
+
+
+def update_material_config(clone_config_name, material, tags):
+    material_file = MaterialConfigFile(
+        template_config_name,
+        clone_config_name,
+        material,
+    )
+    material_file.updateTags(tags)
+
+
+def output_folder(clone_config_name):
+    return Path(clone_config_name + "Output")
+
+
+def is_close_depth(depth_series, target, atol=1.0e-3):
+    return depth_series.apply(
+        lambda value: np.isclose(value, target, atol=atol)
+    )
+
+
+def first_run(data):
+    if isinstance(data, list):
+        if len(data) == 0:
+            raise ValueError("The IOP reader returned an empty list.")
+        return data[0]
+
+    return data
+
+
+def save_dataframe_list(dataframes, output_file):
+    valid_frames = [
+        frame for frame in dataframes
+        if frame is not None and not frame.empty
+    ]
+
+    if valid_frames:
+        pd.concat(
+            valid_frames,
+            ignore_index=True,
+            sort=False,
+        ).to_csv(
+            output_file,
+            index=False,
+        )
+
+
+# ==================================================
+# INPUT READER
+# ==================================================
+
+def read_input_cases(input_file):
+    input_path = Path(input_file)
+
+    if not input_path.exists():
+        raise FileNotFoundError(
+            "Input file was not found: {0}".format(
+                input_path.resolve()
+            )
+        )
+
+    # Each terminal processes one input batch file.
+    # CSV batches may include a header; whitespace-delimited TXT files are
+    # also supported for backward compatibility.
+    if input_path.suffix.lower() == ".csv":
+        data = pd.read_csv(input_path).apply(
+            pd.to_numeric,
+            errors="raise",
+        ).to_numpy(dtype=float)
+        data = np.atleast_2d(data)
+    else:
+        data = np.loadtxt(
+            str(input_path),
+            dtype=float,
+            comments="#",
+            ndmin=2,
+        )
+
+    if data.size == 0:
+        raise ValueError(
+            "The input file is empty: {0}".format(input_path)
+        )
+
+    required_column = max(
+        AOD_865_COLUMN,
+        FMF_COLUMN,
+        RH_COLUMN,
+        CHL_COLUMN,
+        MINERAL_COLUMN,
+        CDOM_COLUMN,
+    )
+
+    if data.shape[1] <= required_column:
+        raise ValueError(
+            "The input file has {0} columns, but column index "
+            "{1} is required.".format(
+                data.shape[1],
+                required_column,
+            )
+        )
+
+    rows = []
+
+    for row_index, row in enumerate(data):
+        fmf_value = float(row[FMF_COLUMN])
+
+        if 0.0 <= fmf_value <= 1.0:
+            fmf_percent = 100.0 * fmf_value
+        else:
+            fmf_percent = fmf_value
+
+        global_case_id = CASE_START + row_index
+
+        case = {
+            "case_id": global_case_id,
+            "source_row_number": global_case_id,
+            "target_aod_865": float(row[AOD_865_COLUMN]),
+            "fine_mode_fraction_percent": fmf_percent,
+            "relative_humidity_percent": float(row[RH_COLUMN]),
+            "water_case_id": global_case_id,
+            "chlorophyll_mg_m3": float(row[CHL_COLUMN]),
+            "mineral_g_m3": float(row[MINERAL_COLUMN]),
+            "cdom_443_m_minus_1": float(row[CDOM_COLUMN]),
+        }
+
+        for name, value in case.items():
+            if name in (
+                "case_id",
+                "source_row_number",
+                "water_case_id",
+            ):
+                continue
+
+            if not np.isfinite(value):
+                raise ValueError(
+                    "Non-finite value for {0} in input row {1}: "
+                    "{2}".format(
+                        name,
+                        row_index + 1,
+                        value,
+                    )
+                )
+
+        if case["target_aod_865"] <= 0.0:
+            raise ValueError(
+                "AOD865 must be positive in input row {0}.".format(
+                    row_index + 1
+                )
+            )
+
+        if not 0.0 <= case["fine_mode_fraction_percent"] <= 100.0:
+            raise ValueError(
+                "FMF must be between 0 and 100 percent in input "
+                "row {0}.".format(row_index + 1)
+            )
+
+        if not 0.0 <= case["relative_humidity_percent"] <= 100.0:
+            raise ValueError(
+                "RH must be between 0 and 100 percent in input "
+                "row {0}.".format(row_index + 1)
+            )
+
+        if case["chlorophyll_mg_m3"] < 0.0:
+            raise ValueError(
+                "Chlorophyll cannot be negative in input row "
+                "{0}.".format(row_index + 1)
+            )
+
+        if case["mineral_g_m3"] < 0.0:
+            raise ValueError(
+                "Mineral concentration cannot be negative in input "
+                "row {0}.".format(row_index + 1)
+            )
+
+        if case["cdom_443_m_minus_1"] < 0.0:
+            raise ValueError(
+                "CDOM cannot be negative in input row {0}.".format(
+                    row_index + 1
+                )
+            )
+
+        rows.append(case)
+
+    cases_df = pd.DataFrame(rows)
+
+    if N_CASES_OVERRIDE is not None:
+        if N_CASES_OVERRIDE <= 0:
+            raise ValueError(
+                "N_CASES_OVERRIDE must be positive or None."
+            )
+        cases_df = cases_df.head(N_CASES_OVERRIDE).copy()
+
+    if cases_df.empty:
+        raise ValueError("No input cases were selected.")
+
+    return cases_df
+
+
+# ==================================================
+# IOP HELPERS
+# ==================================================
+
+def get_depths(iop):
+    if hasattr(iop, "layerDepths"):
+        return np.asarray(iop.layerDepths, dtype=float)
+
+    if hasattr(iop, "depth"):
+        return np.asarray(iop.depth, dtype=float)
+
+    raise AttributeError(
+        "Could not find layerDepths or depth in the IOP object."
+    )
+
+
+def get_absorption(iop):
+    if hasattr(iop, "absorptionCoefficients"):
+        return np.asarray(
+            iop.absorptionCoefficients,
+            dtype=float,
+        )
+
+    if hasattr(iop, "absorption"):
+        return np.asarray(iop.absorption, dtype=float)
+
+    raise AttributeError(
+        "Could not find absorption coefficients in the IOP object."
+    )
+
+
+def get_scattering(iop):
+    if hasattr(iop, "scatteringCoefficients"):
+        return np.asarray(
+            iop.scatteringCoefficients,
+            dtype=float,
+        )
+
+    if hasattr(iop, "scattering"):
+        return np.asarray(iop.scattering, dtype=float)
+
+    raise AttributeError(
+        "Could not find scattering coefficients in the IOP object."
+    )
+
+
+def read_iops_file(clone_config_name):
+    iop_path = output_folder(clone_config_name) / "iops.txt"
+
+    if not iop_path.exists():
+        raise FileNotFoundError(
+            "Missing IOP file: {0}".format(iop_path)
+        )
+
+    return read_IOPs(str(iop_path))
+
+
+def compute_aod_865_from_iop(iop):
+    absorption = get_absorption(iop)
+    scattering = get_scattering(iop)
+    depths = get_depths(iop)
+
+    layer_idx = AEROSOL_LAYER_NUMBER_MATLAB - 1
+
+    if absorption.shape != scattering.shape:
+        raise ValueError(
+            "Absorption and scattering shapes differ: "
+            "{0} and {1}".format(
+                absorption.shape,
+                scattering.shape,
+            )
+        )
+
+    if absorption.ndim == 2:
+        if layer_idx >= absorption.shape[0]:
+            raise IndexError(
+                "Aerosol layer index {0} exceeds the number of "
+                "IOP layers {1}.".format(
+                    layer_idx,
+                    absorption.shape[0],
+                )
+            )
+
+        abs_value = float(absorption[layer_idx, -1])
+        sca_value = float(scattering[layer_idx, -1])
+
+    elif absorption.ndim == 1:
+        if layer_idx >= absorption.shape[0]:
+            raise IndexError(
+                "Aerosol layer index {0} exceeds the number of "
+                "IOP layers {1}.".format(
+                    layer_idx,
+                    absorption.shape[0],
+                )
+            )
+
+        abs_value = float(absorption[layer_idx])
+        sca_value = float(scattering[layer_idx])
+
+    else:
+        raise ValueError(
+            "Unexpected absorption array shape: {0}".format(
+                absorption.shape
+            )
+        )
+
+    if layer_idx == 0:
+        thickness = float(depths[1] - depths[0])
+    else:
+        thickness = float(
+            depths[layer_idx] - depths[layer_idx - 1]
+        )
+
+    if thickness <= 0.0:
+        raise ValueError(
+            "Invalid aerosol layer thickness: {0}".format(thickness)
+        )
+
+    aod_865 = (abs_value + sca_value) * thickness
+
+    return float(aod_865)
+
+
+# ==================================================
+# MATERIAL UPDATES
+# ==================================================
+
+def format_aerosol_material_profile(volume_fraction):
+    return "{0} {1:.10e}".format(
+        AEROSOL_LAYER_NUMBER_MATLAB,
+        float(volume_fraction),
+    )
+
+
+def update_aerosol_material(
+    clone_config_name,
+    volume_fraction,
+    fine_mode_fraction_percent,
+    relative_humidity_percent,
+):
+    tags = {
+        "PROFILE_TYPE": "volume_fraction",
+        "MATERIAL_PROFILE": format_aerosol_material_profile(
+            volume_fraction
+        ),
+        "FINE_MODE_FRACTION": "{0:.8f}".format(
+            fine_mode_fraction_percent / 100.0
+        ),
+        "RELATIVE_HUMIDITY": "{0:.8f}".format(
+            relative_humidity_percent / 100.0
+        ),
+    }
+
+    update_material_config(
+        clone_config_name,
+        MATERIAL_AEROSOLS,
+        tags,
+    )
+
+
+def update_normal_water_materials(
+    clone_config_name,
+    chlorophyll,
+    mineral,
+    cdom,
+):
+    pure_water_tags = {
+        "PROFILE_LABEL": "layer_numbering",
+        "MATERIAL_PROFILE": "1",
+        "SALINITY": "35",
+        "TEMPERATURE": "290",
+        "PRESSURE": "1e5",
+    }
+
+    ccrr_tags = {
+        "PROFILE_LABEL": "layer_numbering",
+        "CHLOROPHYLL_CONCENTRATION":
+            "1 {0:.8e}".format(chlorophyll),
+        "MINERAL_CONCENTRATION":
+            "1 {0:.8e}".format(mineral),
+        "CDOM_ABSORPTION_443":
+            "1 {0:.8e}".format(cdom),
+        "CDOM_ABSORPTION_SLOPE": "0.0176",
+        "MINERAL_ABSORPTION_SLOPE": "0.0123",
+        "HG_OVERRIDE_VALUE": "nan",
+        "CHLOROPHYLL_ABSORPTION_FACTOR": "0.5",
+    }
+
+    update_material_config(
+        clone_config_name,
+        MATERIAL_PURE_WATER,
+        pure_water_tags,
+    )
+
+    update_material_config(
+        clone_config_name,
+        MATERIAL_CCRR,
+        ccrr_tags,
+    )
+
+
+def update_black_water_materials(clone_config_name):
+    pure_water_tags = {
+        "PROFILE_LABEL": "layer_numbering",
+        "MATERIAL_PROFILE": "1 1.0\n2 0.0",
+        "SALINITY": "35",
+        "TEMPERATURE": "290",
+        "PRESSURE": "1e5",
+    }
+
+    vacuum_tags = {
+        "PROFILE_LABEL": "layer_numbering",
+        "MATERIAL_PROFILE": "1 0.0\n2 1.0",
+    }
+
+    update_material_config(
+        clone_config_name,
+        MATERIAL_PURE_WATER,
+        pure_water_tags,
+    )
+
+    update_material_config(
+        clone_config_name,
+        MATERIAL_VACUUM,
+        vacuum_tags,
+    )
+
+
+# ==================================================
+# MAIN CONFIGURATION TAGS
+# ==================================================
+
+def aerosol_calibration_main_tags():
+    return {
+        "name": "Main",
+        "SOURCE_TYPE": SOURCE_TYPE,
+        "SOURCE_ZENITH_ANGLE": "0.0",
+
+        "MATERIALS_INCLUDED_UPPER_SLAB": "aerosols",
+        "MATERIALS_INCLUDED_LOWER_SLAB": "vacuum",
+
+        "STREAM_UPPER_SLAB_SIZE": "40",
+
+        "DETECTOR_WAVELENGTHS": "865",
+
+        "DETECTOR_DEPTHS_UPPER_SLAB": "0.0",
+        "DETECTOR_AZIMUTH_ANGLES": "nan",
+        "DETECTOR_POLAR_ANGLES": "0",
+
+        "SAVE_IOPS": "true",
+        "SAVE_RADIANCE": "false",
+        "SAVE_COSINE_IRRADIANCE": "false",
+
+        "REPEATED_RUN_SIZE": "1",
+    }
+
+
+def normal_main_tags(sza, vza, raz):
+    return {
+        "name": "Main",
+        "SOURCE_TYPE": SOURCE_TYPE,
+        "SOURCE_ZENITH_ANGLE": str(sza),
+
+        "BOTTOM_BOUNDARY_SURFACE": "white",
+        "BOTTOM_BOUNDARY_SURFACE_SCALING_FACTOR": "0.0",
+
+        "STREAM_UPPER_SLAB_SIZE": "40",
+
+        "LAYER_DEPTHS_LOWER_SLAB": NORMAL_LOWER_DEPTHS,
+
+        "MATERIALS_INCLUDED_UPPER_SLAB":
+            "earth_atmospheric_gases aerosols",
+
+        "MATERIALS_INCLUDED_LOWER_SLAB":
+            "pure_water water_impurity_ccrr",
+
+        "DETECTOR_DEPTHS_UPPER_SLAB":
+            "{0} {1}".format(
+                TOA_DEPTH,
+                ABOVE_SURFACE_DEPTH,
+            ),
+
+        "DETECTOR_DEPTHS_LOWER_SLAB":
+            str(BELOW_SURFACE_DEPTH),
+
+        "DETECTOR_AZIMUTH_ANGLES": str(raz),
+        "DETECTOR_POLAR_ANGLES": str(vza),
+        "DETECTOR_WAVELENGTHS":
+            " ".join(map(str, wavelengths)),
+
+        "SAVE_RADIANCE": "true",
+        "SAVE_COSINE_IRRADIANCE": "true",
+        "SAVE_MATERIAL_PROFILE": "false",
+        "REPEATED_RUN_SIZE": "1",
+    }
+
+
+def black_main_tags(sza, vza, raz):
+    return {
+        "name": "Main",
+        "SOURCE_TYPE": SOURCE_TYPE,
+        "SOURCE_ZENITH_ANGLE": str(sza),
+
+        "BOTTOM_BOUNDARY_SURFACE": "white",
+        "BOTTOM_BOUNDARY_SURFACE_SCALING_FACTOR": "0.0",
+
+        "STREAM_UPPER_SLAB_SIZE": "40",
+
+        "LAYER_DEPTHS_LOWER_SLAB": BLACK_LOWER_DEPTHS,
+
+        "MATERIALS_INCLUDED_UPPER_SLAB":
+            "earth_atmospheric_gases aerosols",
+
+        "MATERIALS_INCLUDED_LOWER_SLAB":
+            "pure_water vacuum",
+
+        "DETECTOR_DEPTHS_UPPER_SLAB":
+            str(ABOVE_SURFACE_DEPTH),
+
+        "DETECTOR_DEPTHS_LOWER_SLAB":
+            str(BELOW_SURFACE_DEPTH),
+
+        "DETECTOR_AZIMUTH_ANGLES": str(raz),
+        "DETECTOR_POLAR_ANGLES": str(vza),
+        "DETECTOR_WAVELENGTHS":
+            " ".join(map(str, wavelengths)),
+
+        "SAVE_RADIANCE": "true",
+        "SAVE_COSINE_IRRADIANCE": "false",
+        "SAVE_MATERIAL_PROFILE": "false",
+        "REPEATED_RUN_SIZE": "1",
+    }
+
+
+# ==================================================
+# AEROSOL CALIBRATION
+# ==================================================
+
+def run_reference_aerosol_case(case_row):
+    case_id = int(case_row["case_id"])
+
+    clone_config_name = clone(
+        template_config_name,
+        "_case_{0}_AEROSOL_REFERENCE".format(case_id),
+    )
+
+    update_main_config(
+        clone_config_name,
+        aerosol_calibration_main_tags(),
+    )
+
+    update_aerosol_material(
+        clone_config_name=clone_config_name,
+        volume_fraction=REFERENCE_VOLUME_FRACTION,
+        fine_mode_fraction_percent=float(
+            case_row["fine_mode_fraction_percent"]
+        ),
+        relative_humidity_percent=float(
+            case_row["relative_humidity_percent"]
+        ),
+    )
+
+    print(
+        "Running aerosol reference case: {0}".format(
+            clone_config_name
+        )
+    )
+
+    run_accurt(clone_config_name)
+
+    iop = first_run(
+        read_iops_file(clone_config_name)
+    )
+
+    reference_aod = compute_aod_865_from_iop(iop)
+
+    if not np.isfinite(reference_aod) or reference_aod <= 0.0:
+        raise ValueError(
+            "Invalid reference AOD: {0}".format(reference_aod)
+        )
+
+    fv_multiplier = (
+        float(case_row["target_aod_865"])
+        / reference_aod
+    )
+
+    calibrated_volume_fraction = (
+        fv_multiplier * REFERENCE_VOLUME_FRACTION
+    )
+
+    return {
+        "reference_clone": clone_config_name,
+        "reference_aod_865": reference_aod,
+        "fv_multiplier": fv_multiplier,
+        "calibrated_volume_fraction":
+            calibrated_volume_fraction,
+    }
+
+
+def calibrate_one_case(case_row):
+    """
+    Determine the calibrated aerosol volume fraction from one reference run.
+
+    No separate verification simulation is performed and no calibration CSV
+    is created. This reduces the number of AccuRT runs for each input case.
+    """
+    reference_result = run_reference_aerosol_case(case_row)
+
+    return {
+        "case_id": int(case_row["case_id"]),
+        "source_row_number": int(case_row["source_row_number"]),
+        "target_aod_865": float(case_row["target_aod_865"]),
+        "fine_mode_fraction_percent": float(
+            case_row["fine_mode_fraction_percent"]
+        ),
+        "relative_humidity_percent": float(
+            case_row["relative_humidity_percent"]
+        ),
+        "reference_aod_865": reference_result["reference_aod_865"],
+        # These are intentionally not evaluated because the separate
+        # verification run has been removed.
+        "simulated_aod_865_after_calibration": np.nan,
+        "percent_error": np.nan,
+        "fv_multiplier": reference_result["fv_multiplier"],
+        "calibrated_volume_fraction": reference_result[
+            "calibrated_volume_fraction"
+        ],
+        "material_profile": format_aerosol_material_profile(
+            reference_result["calibrated_volume_fraction"]
+        ),
+        "reference_clone": reference_result["reference_clone"],
+        "verification_clone": "",
+        "status": "success",
+    }
+
+
+# ==================================================
+# NORMAL AND BLACK SIMULATIONS
+# ==================================================
+
+def run_normal_case(
+    sim_id,
+    case_row,
+    calibrated_volume_fraction,
+    sza,
+    vza,
+    raz,
+):
+    case_id = int(case_row["case_id"])
+
+    suffix = (
+        "_sim_{0}_NORMAL"
+        "_CASE_{1}"
+        "_SZA_{2}_VZA_{3}_RAZ_{4}"
+    ).format(
+        sim_id,
+        case_id,
+        sza,
+        vza,
+        raz,
+    )
+
+    clone_config_name = clone(
+        template_config_name,
+        suffix,
+    )
+
+    update_main_config(
+        clone_config_name,
+        normal_main_tags(sza, vza, raz),
+    )
+
+    update_aerosol_material(
+        clone_config_name=clone_config_name,
+        volume_fraction=calibrated_volume_fraction,
+        fine_mode_fraction_percent=float(
+            case_row["fine_mode_fraction_percent"]
+        ),
+        relative_humidity_percent=float(
+            case_row["relative_humidity_percent"]
+        ),
+    )
+
+    update_normal_water_materials(
+        clone_config_name=clone_config_name,
+        chlorophyll=float(
+            case_row["chlorophyll_mg_m3"]
+        ),
+        mineral=float(
+            case_row["mineral_g_m3"]
+        ),
+        cdom=float(
+            case_row["cdom_443_m_minus_1"]
+        ),
+    )
+
+    run_accurt(clone_config_name)
+
+    return clone_config_name
+
+
+def run_black_case(
+    sim_id,
+    case_row,
+    calibrated_volume_fraction,
+    sza,
+    vza,
+    raz,
+):
+    case_id = int(case_row["case_id"])
+
+    suffix = (
+        "_sim_{0}_BLACK"
+        "_CASE_{1}"
+        "_SZA_{2}_VZA_{3}_RAZ_{4}"
+    ).format(
+        sim_id,
+        case_id,
+        sza,
+        vza,
+        raz,
+    )
+
+    clone_config_name = clone(
+        template_config_name,
+        suffix,
+    )
+
+    update_main_config(
+        clone_config_name,
+        black_main_tags(sza, vza, raz),
+    )
+
+    update_aerosol_material(
+        clone_config_name=clone_config_name,
+        volume_fraction=calibrated_volume_fraction,
+        fine_mode_fraction_percent=float(
+            case_row["fine_mode_fraction_percent"]
+        ),
+        relative_humidity_percent=float(
+            case_row["relative_humidity_percent"]
+        ),
+    )
+
+    update_black_water_materials(clone_config_name)
+
+    run_accurt(clone_config_name)
+
+    return clone_config_name
+
+
+# ==================================================
+# OUTPUT READERS
+# ==================================================
+
+def radiance_to_dataframe(
+    clone_config_name,
+    sza,
+    vza,
+    raz,
+    water_type,
+    run_type,
+    slab_type,
+):
+    radiance_file = (
+        output_folder(clone_config_name)
+        / "radiance.txt"
+    )
+
+    if not radiance_file.exists():
+        raise FileNotFoundError(
+            "Missing radiance file: {0}".format(
+                radiance_file
+            )
+        )
+
+    radiance_data = read_radiance(
+        str(radiance_file)
+    )
+
+    rows = []
+
+    for run in radiance_data:
+        for depth_index in range(run.nDepths):
+            for wavelength_index in range(
+                run.nWavelengths
+            ):
+                for polar_index in range(
+                    run.nPolarAngles
+                ):
+                    for azimuth_index in range(
+                        run.nAzimuthAngles
+                    ):
+                        rows.append({
+                            "SZA": sza,
+                            "VZA": vza,
+                            "RAZ": raz,
+                            "WaterType": water_type,
+                            "RunType": run_type,
+                            "SlabType": slab_type,
+                            "Depth":
+                                run.depth[depth_index],
+                            "Wavelength":
+                                run.wavelength[
+                                    wavelength_index
+                                ],
+                            "DetectorVZA":
+                                run.polarAngle[
+                                    polar_index
+                                ],
+                            "DetectorRAZ":
+                                run.azimuthAngle[
+                                    azimuth_index
+                                ],
+                            "Radiance":
+                                run.radiance[
+                                    depth_index
+                                ][
+                                    wavelength_index
+                                ][
+                                    polar_index
+                                ][
+                                    azimuth_index
+                                ],
+                        })
+
+    return pd.DataFrame(rows)
+
+
+def irradiance_to_dataframe(
+    clone_config_name,
+    sza,
+    vza,
+    raz,
+    water_type,
+    run_type,
+):
+    irradiance_file = (
+        output_folder(clone_config_name)
+        / "cosine_irradiance_total_downward.txt"
+    )
+
+    if not irradiance_file.exists():
+        raise FileNotFoundError(
+            "Missing irradiance file: {0}".format(
+                irradiance_file
+            )
+        )
+
+    irradiance_data = read_irradiance(
+        str(irradiance_file)
+    )
+
+    rows = []
+
+    for run in irradiance_data:
+        irradiance = np.asarray(
+            run.irradiance,
+            dtype=float,
+        )
+
+        for depth_index in range(run.nDepths):
+            for wavelength_index in range(
+                run.nWavelengths
+            ):
+                rows.append({
+                    "SZA": sza,
+                    "VZA": vza,
+                    "RAZ": raz,
+                    "WaterType": water_type,
+                    "RunType": run_type,
+                    "SlabType": "UPPER",
+                    "Depth": run.depth[depth_index],
+                    "Wavelength":
+                        run.wavelength[wavelength_index],
+                    "Ed": irradiance[
+                        depth_index,
+                        wavelength_index,
+                    ],
+                })
+
+    return pd.DataFrame(rows)
+
+
+# ==================================================
+# FINAL PRODUCT CALCULATION
+# ==================================================
+
+def safe_first_value(dataframe, column_name):
+    if dataframe.empty:
+        return np.nan
+
+    return float(dataframe[column_name].iloc[0])
+
+
+def compute_products_for_case(
+    sim_id,
+    case_row,
+    calibration_result,
+    sza,
+    vza,
+    raz,
+    normal_clone,
+    black_clone,
+    radiance_df,
+    irradiance_df,
+):
+    final_rows = []
+
+    for wavelength in wavelengths:
+        upper_normal = radiance_df[
+            (radiance_df["SZA"] == sza)
+            & (radiance_df["VZA"] == vza)
+            & (radiance_df["RAZ"].isna())
+            & (radiance_df["Wavelength"] == wavelength)
+            & (radiance_df["WaterType"] == "normal")
+            & (radiance_df["RunType"] == "NORMAL")
+            & (radiance_df["SlabType"] == "UPPER")
+        ]
+
+        upper_black = radiance_df[
+            (radiance_df["SZA"] == sza)
+            & (radiance_df["VZA"] == vza)
+            & (radiance_df["RAZ"].isna())
+            & (radiance_df["Wavelength"] == wavelength)
+            & (radiance_df["WaterType"] == "black")
+            & (radiance_df["RunType"] == "BLACK")
+            & (radiance_df["SlabType"] == "UPPER")
+        ]
+
+        lower_normal = radiance_df[
+            (radiance_df["SZA"] == sza)
+            & (radiance_df["VZA"] == vza)
+            & (radiance_df["RAZ"].isna())
+            & (radiance_df["Wavelength"] == wavelength)
+            & (radiance_df["WaterType"] == "normal")
+            & (radiance_df["RunType"] == "NORMAL")
+            & (radiance_df["SlabType"] == "LOWER")
+        ]
+
+        normal_irradiance = irradiance_df[
+            (irradiance_df["SZA"] == sza)
+            & (irradiance_df["VZA"] == vza)
+            & (irradiance_df["RAZ"].isna())
+            & (irradiance_df["Wavelength"] == wavelength)
+            & (irradiance_df["WaterType"] == "normal")
+            & (irradiance_df["RunType"] == "NORMAL")
+        ]
+
+        l_toa_row = upper_normal[
+            is_close_depth(
+                upper_normal["Depth"],
+                TOA_DEPTH,
+            )
+        ]
+
+        l_above_normal_row = upper_normal[
+            is_close_depth(
+                upper_normal["Depth"],
+                ABOVE_SURFACE_DEPTH,
+            )
+        ]
+
+        l_above_black_row = upper_black[
+            is_close_depth(
+                upper_black["Depth"],
+                ABOVE_SURFACE_DEPTH,
+            )
+        ]
+
+        l_below_row = lower_normal[
+            is_close_depth(
+                lower_normal["Depth"],
+                BELOW_SURFACE_DEPTH,
+            )
+        ]
+
+        ed_above_row = normal_irradiance[
+            is_close_depth(
+                normal_irradiance["Depth"],
+                ABOVE_SURFACE_DEPTH,
+            )
+        ]
+
+        if any(
+            frame.empty
+            for frame in (
+                l_toa_row,
+                l_above_normal_row,
+                l_above_black_row,
+                l_below_row,
+                ed_above_row,
+            )
+        ):
+            print(
+                "[SKIP] sim={0}, SZA={1}, VZA={2}, "
+                "RAZ={3}, wavelength={4}: missing data "
+                "or depth match failed.".format(
+                    sim_id,
+                    sza,
+                    vza,
+                    raz,
+                    wavelength,
+                )
+            )
+            continue
+
+        l_toa = safe_first_value(
+            l_toa_row,
+            "Radiance",
+        )
+
+        l_above_normal = safe_first_value(
+            l_above_normal_row,
+            "Radiance",
+        )
+
+        l_above_black = safe_first_value(
+            l_above_black_row,
+            "Radiance",
+        )
+
+        l_below = safe_first_value(
+            l_below_row,
+            "Radiance",
+        )
+
+        ed_above = safe_first_value(
+            ed_above_row,
+            "Ed",
+        )
+
+        water_leaving_radiance = (
+            l_above_normal - l_above_black
+        )
+
+        if np.isfinite(ed_above) and ed_above != 0.0:
+            r_rs_above = (
+                water_leaving_radiance / ed_above
+            )
+            r_rs_below = l_below / ed_above
+        else:
+            r_rs_above = np.nan
+            r_rs_below = np.nan
+
+        if (
+            np.isfinite(r_rs_below)
+            and r_rs_below != 0.0
+        ):
+            ratio = r_rs_above / r_rs_below
+        else:
+            ratio = np.nan
+
+        final_rows.append({
+            "sim_id": sim_id,
+            "case_id": int(case_row["case_id"]),
+            "source_row_number": int(
+                case_row["source_row_number"]
+            ),
+            "aerosol_case_id": int(
+                case_row["case_id"]
+            ),
+            "water_case_id": int(
+                case_row["water_case_id"]
+            ),
+
+            "target_aod_865": float(
+                case_row["target_aod_865"]
+            ),
+            "reference_aod_865": float(
+                calibration_result[
+                    "reference_aod_865"
+                ]
+            ),
+            "simulated_aod_865_after_calibration":
+                float(
+                    calibration_result[
+                        "simulated_aod_865_after_calibration"
+                    ]
+                ),
+            "aod_calibration_percent_error":
+                float(
+                    calibration_result[
+                        "percent_error"
+                    ]
+                ),
+
+            "fine_mode_fraction_percent": float(
+                case_row[
+                    "fine_mode_fraction_percent"
+                ]
+            ),
+            "relative_humidity_percent": float(
+                case_row[
+                    "relative_humidity_percent"
+                ]
+            ),
+            "fv_multiplier": float(
+                calibration_result["fv_multiplier"]
+            ),
+            "calibrated_volume_fraction": float(
+                calibration_result[
+                    "calibrated_volume_fraction"
+                ]
+            ),
+            "material_profile":
+                calibration_result[
+                    "material_profile"
+                ],
+
+            "chlorophyll_mg_m3": float(
+                case_row["chlorophyll_mg_m3"]
+            ),
+            "mineral_g_m3": float(
+                case_row["mineral_g_m3"]
+            ),
+            "cdom_443_m_minus_1": float(
+                case_row["cdom_443_m_minus_1"]
+            ),
+
+            "SZA": sza,
+            "VZA": vza,
+            "RAZ": raz,
+            "Wavelength": wavelength,
+
+            "L_TOA": l_toa,
+            "L_above_normal": l_above_normal,
+            "L_above_black": l_above_black,
+            "L_below_normal": l_below,
+            "Lw": water_leaving_radiance,
+            "Ed_above": ed_above,
+
+            "R_rs": r_rs_above,
+            "r_rs": r_rs_below,
+            "R_rs_over_r_rs": ratio,
+
+            "normal_clone": normal_clone,
+            "black_clone": black_clone,
+            "status": "success",
+        })
+
+    return pd.DataFrame(final_rows)
+
+
+# ==================================================
+# MAIN
+# ==================================================
+
+def main():
+    cases_df = read_input_cases(INPUT_FILE)
+
+    all_final = []
+    all_radiance = []
+    all_irradiance = []
+
+    total_simulations = (
+        len(cases_df)
+        * len(SZA_list)
+        * len(VZA_list)
+        * len(RAZ_list)
+    )
+
+    sim_id = 0
+
+    print("=" * 80)
+    print("Starting integrated AccuRT driver")
+    print("=" * 80)
+    print(
+        "Input file: {0}".format(
+            Path(INPUT_FILE).resolve()
+        )
+    )
+    print("Batch number: {0}".format(BATCH_NUMBER))
+    print("Input cases: {0}".format(len(cases_df)))
+    print(
+        "Global case range: {0} to {1}".format(
+            int(cases_df["case_id"].min()),
+            int(cases_df["case_id"].max()),
+        )
+    )
+    print("SZA values: {0}".format(SZA_list))
+    print(
+        "Total normal/black simulation pairs: {0}".format(
+            total_simulations
+        )
+    )
+    print("=" * 80)
+
+    for _, case_row in cases_df.iterrows():
+        case_id = int(case_row["case_id"])
+
+        print("\n" + "=" * 80)
+        print(
+            "CALIBRATING AEROSOL CASE {0} "
+            "(input row {1})".format(
+                case_id,
+                int(case_row["source_row_number"]),
+            )
+        )
+        print("=" * 80)
+
+        try:
+            calibration_result = calibrate_one_case(
+                case_row
+            )
+
+            print(
+                "Aerosol calibration complete: "
+                "target={0:.8g}, reference={1:.8g}, "
+                "FV multiplier={2:.8g}".format(
+                    calibration_result["target_aod_865"],
+                    calibration_result["reference_aod_865"],
+                    calibration_result["fv_multiplier"],
+                )
+            )
+
+        except Exception as error:
+            print(
+                "ERROR while calibrating case {0}: {1}".format(
+                    case_id,
+                    error,
+                )
+            )
+
+            continue
+
+        for sza in SZA_list:
+            for vza in VZA_list:
+                for raz in RAZ_list:
+                    sim_id += 1
+
+                    print("\n" + "=" * 80)
+                    print(
+                        "Simulation {0}/{1}: "
+                        "CASE={2}, SZA={3}, VZA={4}, "
+                        "RAZ={5}".format(
+                            sim_id,
+                            total_simulations,
+                            case_id,
+                            sza,
+                            vza,
+                            raz,
+                        )
+                    )
+                    print("=" * 80)
+
+                    try:
+                        normal_clone = run_normal_case(
+                            sim_id=sim_id,
+                            case_row=case_row,
+                            calibrated_volume_fraction=(
+                                calibration_result[
+                                    "calibrated_volume_fraction"
+                                ]
+                            ),
+                            sza=sza,
+                            vza=vza,
+                            raz=raz,
+                        )
+
+                        black_clone = run_black_case(
+                            sim_id=sim_id,
+                            case_row=case_row,
+                            calibrated_volume_fraction=(
+                                calibration_result[
+                                    "calibrated_volume_fraction"
+                                ]
+                            ),
+                            sza=sza,
+                            vza=vza,
+                            raz=raz,
+                        )
+
+                        upper_normal = radiance_to_dataframe(
+                            normal_clone,
+                            sza,
+                            vza,
+                            raz,
+                            "normal",
+                            "NORMAL",
+                            "UPPER",
+                        )
+
+                        lower_normal = radiance_to_dataframe(
+                            normal_clone,
+                            sza,
+                            vza,
+                            raz,
+                            "normal",
+                            "NORMAL",
+                            "LOWER",
+                        )
+
+                        upper_black = radiance_to_dataframe(
+                            black_clone,
+                            sza,
+                            vza,
+                            raz,
+                            "black",
+                            "BLACK",
+                            "UPPER",
+                        )
+
+                        normal_irradiance = (
+                            irradiance_to_dataframe(
+                                normal_clone,
+                                sza,
+                                vza,
+                                raz,
+                                "normal",
+                                "NORMAL",
+                            )
+                        )
+
+                        case_radiance = pd.concat(
+                            [
+                                upper_normal,
+                                lower_normal,
+                                upper_black,
+                            ],
+                            ignore_index=True,
+                            sort=False,
+                        )
+
+                        case_radiance["sim_id"] = sim_id
+                        case_radiance["case_id"] = case_id
+                        case_radiance[
+                            "source_row_number"
+                        ] = int(
+                            case_row[
+                                "source_row_number"
+                            ]
+                        )
+
+                        normal_irradiance[
+                            "sim_id"
+                        ] = sim_id
+                        normal_irradiance[
+                            "case_id"
+                        ] = case_id
+                        normal_irradiance[
+                            "source_row_number"
+                        ] = int(
+                            case_row[
+                                "source_row_number"
+                            ]
+                        )
+
+                        final_case = (
+                            compute_products_for_case(
+                                sim_id=sim_id,
+                                case_row=case_row,
+                                calibration_result=(
+                                    calibration_result
+                                ),
+                                sza=sza,
+                                vza=vza,
+                                raz=raz,
+                                normal_clone=normal_clone,
+                                black_clone=black_clone,
+                                radiance_df=case_radiance,
+                                irradiance_df=(
+                                    normal_irradiance
+                                ),
+                            )
+                        )
+
+                        all_radiance.append(
+                            case_radiance
+                        )
+                        all_irradiance.append(
+                            normal_irradiance
+                        )
+                        all_final.append(
+                            final_case
+                        )
+
+                    except Exception as error:
+                        print(
+                            "ERROR in simulation {0}: {1}".format(
+                                sim_id,
+                                error,
+                            )
+                        )
+
+                        failure_row = pd.DataFrame([{
+                            "sim_id": sim_id,
+                            "case_id": case_id,
+                            "source_row_number": int(
+                                case_row[
+                                    "source_row_number"
+                                ]
+                            ),
+                            "aerosol_case_id": case_id,
+                            "water_case_id": int(
+                                case_row[
+                                    "water_case_id"
+                                ]
+                            ),
+                            "target_aod_865": float(
+                                case_row[
+                                    "target_aod_865"
+                                ]
+                            ),
+                            "fine_mode_fraction_percent":
+                                float(
+                                    case_row[
+                                        "fine_mode_fraction_percent"
+                                    ]
+                                ),
+                            "relative_humidity_percent":
+                                float(
+                                    case_row[
+                                        "relative_humidity_percent"
+                                    ]
+                                ),
+                            "fv_multiplier":
+                                calibration_result.get(
+                                    "fv_multiplier",
+                                    np.nan,
+                                ),
+                            "calibrated_volume_fraction":
+                                calibration_result.get(
+                                    "calibrated_volume_fraction",
+                                    np.nan,
+                                ),
+                            "chlorophyll_mg_m3":
+                                float(
+                                    case_row[
+                                        "chlorophyll_mg_m3"
+                                    ]
+                                ),
+                            "mineral_g_m3":
+                                float(
+                                    case_row[
+                                        "mineral_g_m3"
+                                    ]
+                                ),
+                            "cdom_443_m_minus_1":
+                                float(
+                                    case_row[
+                                        "cdom_443_m_minus_1"
+                                    ]
+                                ),
+                            "SZA": sza,
+                            "VZA": vza,
+                            "RAZ": raz,
+                            "Wavelength": np.nan,
+                            "R_rs": np.nan,
+                            "r_rs": np.nan,
+                            "R_rs_over_r_rs": np.nan,
+                            "status":
+                                "failed: {0}".format(error),
+                        }])
+
+                        all_final.append(failure_row)
+
+                    save_dataframe_list(
+                        all_final,
+                        OUTPUT_FINAL_CSV,
+                    )
+
+                    save_dataframe_list(
+                        all_radiance,
+                        OUTPUT_RADIANCE_CSV,
+                    )
+
+                    save_dataframe_list(
+                        all_irradiance,
+                        OUTPUT_IRRADIANCE_CSV,
+                    )
+
+                    print(
+                        "Progress saved to {0}".format(
+                            OUTPUT_FINAL_CSV
+                        )
+                    )
+
+    print("\n" + "=" * 80)
+    print("INTEGRATED DRIVER COMPLETE")
+    print(
+        "Final dataset: {0}".format(
+            OUTPUT_FINAL_CSV
+        )
+    )
+    print(
+        "Raw radiance: {0}".format(
+            OUTPUT_RADIANCE_CSV
+        )
+    )
+    print(
+        "Raw irradiance: {0}".format(
+            OUTPUT_IRRADIANCE_CSV
+        )
+    )
+    print("=" * 80)
+
+
+if __name__ == "__main__":
+    main()
