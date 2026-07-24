@@ -1,0 +1,1165 @@
+#!/usr/bin/env python3
+
+import os
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, List, Optional
+
+import numpy as np
+import pandas as pd
+
+
+# =============================================================================
+# Environment setup
+# =============================================================================
+
+ACCURT_PYTHON_DRIVER_PATH = os.getcwd()
+
+os.environ["ACCURT_PYTHON_DRIVER_PATH"] = (
+    ACCURT_PYTHON_DRIVER_PATH
+)
+
+os.environ["PATH"] = (
+    os.environ.get("PATH", "")
+    + os.pathsep
+    + ACCURT_PYTHON_DRIVER_PATH
+)
+
+sys.path.insert(
+    1,
+    ACCURT_PYTHON_DRIVER_PATH
+)
+
+from ConfigFile import MainConfigFile, MaterialConfigFile
+from MaterialEnum import Material
+from ConfigFileTypeEnum import ConfigFileType
+from utils import *
+
+
+
+# =============================================================================
+# User settings
+# =============================================================================
+
+template_config_name = "default"
+
+# Input file containing the original Ahmad simulation parameters.
+INPUT_FILE = "Random_input_VIIRS_CCRR_ahmad.txt"
+
+# Use an integer such as 4 to test only the first four input rows.
+# Use None to process every row in the input file.
+N_CASES_OVERRIDE: Optional[int] = None
+
+OUTPUT_CSV = "calibrated_aerosol_cases_verified.csv"
+
+wavelengths = [865]
+
+SOURCE_TYPE = "constant_one"
+
+# MATLAB-style layer number, beginning from 1.
+AEROSOL_LAYER_NUMBER_MATLAB = 14
+
+# Reference aerosol volume fraction used in the first calibration run.
+REFERENCE_VOLUME_FRACTION = 1.0e-11
+REFERENCE_MATERIAL_PROFILE = (
+    f"{AEROSOL_LAYER_NUMBER_MATLAB} "
+    f"{REFERENCE_VOLUME_FRACTION:.8e}"
+)
+
+
+# =============================================================================
+# Input text-file column definitions
+# =============================================================================
+
+# The input text file does not have a header.
+#
+# Human-readable column numbers:
+#     Column 12 = target AOD at 865 nm
+#     Column 14 = fine-mode fraction, stored as 0–1
+#     Column 15 = relative humidity, stored as percent
+#
+# Python uses zero-based indexing:
+TARGET_AOD_COLUMN_INDEX = 11
+FMF_COLUMN_INDEX = 13
+RH_COLUMN_INDEX = 14
+
+EXPECTED_NUMBER_OF_COLUMNS = 20
+
+
+# =============================================================================
+# Data container
+# =============================================================================
+
+@dataclass
+class InputCase:
+    case_number: int
+    source_row_number: int
+    target_aod_865: float
+    fine_mode_fraction_percent: float
+    relative_humidity_percent: float
+
+
+# =============================================================================
+# Input-file reader
+# =============================================================================
+
+def load_input_cases(
+    filename: str,
+) -> List[InputCase]:
+    """
+    Read aerosol parameters from the Ahmad text input file.
+
+    The file is expected to:
+        1. contain no header;
+        2. be separated by spaces or tabs;
+        3. contain 20 numerical columns per row.
+
+    Required columns:
+        column 12: target AOD at 865 nm;
+        column 14: fine-mode fraction as a 0–1 fraction;
+        column 15: relative humidity in percent.
+    """
+
+    input_path = Path(filename)
+
+    if not input_path.exists():
+        raise FileNotFoundError(
+            "Input file was not found:\n"
+            f"{input_path.resolve()}"
+        )
+
+    df = pd.read_csv(
+        input_path,
+        sep=r"\s+",
+        header=None,
+        comment="#",
+        engine="python",
+    )
+
+    if df.empty:
+        raise ValueError(
+            f"The input file contains no data: {filename}"
+        )
+
+    print("\nInput-file information")
+    print("-" * 50)
+    print(f"File: {input_path.resolve()}")
+    print(f"Rows: {len(df)}")
+    print(f"Columns: {df.shape[1]}")
+    print("-" * 50)
+
+    if df.shape[1] != EXPECTED_NUMBER_OF_COLUMNS:
+        raise ValueError(
+            f"Expected {EXPECTED_NUMBER_OF_COLUMNS} columns, "
+            f"but found {df.shape[1]} columns in {filename}."
+        )
+
+    # Force all values to numeric so malformed rows are detected.
+    df = df.apply(
+        pd.to_numeric,
+        errors="coerce"
+    )
+
+    invalid_rows = df.index[
+        df.isna().any(axis=1)
+    ].tolist()
+
+    if invalid_rows:
+        shown_rows = [
+            row_number + 1
+            for row_number in invalid_rows[:10]
+        ]
+
+        raise ValueError(
+            "Non-numeric or missing values were found in source "
+            f"rows: {shown_rows}"
+        )
+
+    cases: List[InputCase] = []
+
+    for row_index, row in df.iterrows():
+
+        source_row_number = int(row_index) + 1
+
+        target_aod_865 = float(
+            row.iloc[TARGET_AOD_COLUMN_INDEX]
+        )
+
+        fine_mode_fraction_fraction = float(
+            row.iloc[FMF_COLUMN_INDEX]
+        )
+
+        relative_humidity_percent = float(
+            row.iloc[RH_COLUMN_INDEX]
+        )
+
+        # Validate target AOD.
+        if (
+            not np.isfinite(target_aod_865)
+            or target_aod_865 <= 0.0
+        ):
+            raise ValueError(
+                f"Invalid target AOD in source row "
+                f"{source_row_number}: {target_aod_865}"
+            )
+
+        # FMF is stored in the input file as a fraction.
+        if not (
+            0.0
+            <= fine_mode_fraction_fraction
+            <= 1.0
+        ):
+            raise ValueError(
+                f"Invalid FMF in source row "
+                f"{source_row_number}: "
+                f"{fine_mode_fraction_fraction}. "
+                "Expected a value between 0 and 1."
+            )
+
+        # RH is stored in the input file as percent.
+        if not (
+            0.0
+            <= relative_humidity_percent
+            <= 100.0
+        ):
+            raise ValueError(
+                f"Invalid RH in source row "
+                f"{source_row_number}: "
+                f"{relative_humidity_percent}. "
+                "Expected a value between 0 and 100."
+            )
+
+        fine_mode_fraction_percent = (
+            fine_mode_fraction_fraction * 100.0
+        )
+
+        cases.append(
+            InputCase(
+                case_number=source_row_number,
+                source_row_number=source_row_number,
+                target_aod_865=target_aod_865,
+                fine_mode_fraction_percent=(
+                    fine_mode_fraction_percent
+                ),
+                relative_humidity_percent=(
+                    relative_humidity_percent
+                ),
+            )
+        )
+
+    if N_CASES_OVERRIDE is not None:
+
+        if N_CASES_OVERRIDE <= 0:
+            raise ValueError(
+                "N_CASES_OVERRIDE must be a positive integer "
+                "or None."
+            )
+
+        cases = cases[:N_CASES_OVERRIDE]
+
+    print(
+        f"Cases selected for processing: {len(cases)}"
+    )
+
+    if cases:
+        first_case = cases[0]
+
+        print("\nFirst input case")
+        print("-" * 50)
+        print(
+            "Target AOD at 865 nm:",
+            first_case.target_aod_865
+        )
+        print(
+            "Fine-mode fraction (%):",
+            first_case.fine_mode_fraction_percent
+        )
+        print(
+            "Relative humidity (%):",
+            first_case.relative_humidity_percent
+        )
+        print("-" * 50)
+
+    return cases
+
+
+# =============================================================================
+# Material helpers
+# =============================================================================
+
+def get_material_enum(
+    *candidate_names: str,
+):
+    for name in candidate_names:
+        if hasattr(Material, name):
+            return getattr(Material, name)
+
+    raise AttributeError(
+        f"Material enum not found: {candidate_names}"
+    )
+
+
+MATERIAL_AEROSOLS = get_material_enum(
+    "AEROSOLS"
+)
+
+
+def update_main_config(
+    clone_config_name: str,
+    tags: Dict[str, str],
+) -> None:
+
+    main_config_file = MainConfigFile(
+        template_config_name,
+        clone_config_name
+    )
+
+    main_config_file.updateTags(tags)
+
+
+def update_material_config(
+    clone_config_name: str,
+    material,
+    tags: Dict[str, str],
+) -> None:
+
+    material_file = MaterialConfigFile(
+        template_config_name,
+        clone_config_name,
+        material
+    )
+
+    material_file.updateTags(tags)
+
+
+def run_clone(
+    clone_config_name: str,
+) -> None:
+
+    print(
+        f"Running AccuRT: {clone_config_name}"
+    )
+
+    run_accurt(clone_config_name)
+
+
+def output_folder(
+    clone_config_name: str,
+) -> Path:
+
+    return Path(
+        f"{clone_config_name}Output"
+    )
+
+
+def read_iops_file(
+    clone_config_name: str,
+):
+    path = (
+        output_folder(clone_config_name)
+        / "iops.txt"
+    )
+
+    if not path.exists():
+        raise FileNotFoundError(
+            f"Missing IOP file: {path}"
+        )
+
+    return read_IOPs(str(path))
+
+
+def first_run(data):
+
+    if isinstance(data, list):
+
+        if not data:
+            raise ValueError(
+                "The IOP reader returned an empty list."
+            )
+
+        return data[0]
+
+    return data
+
+
+# =============================================================================
+# Material-profile helper
+# =============================================================================
+
+def create_material_profile(
+    fv_multiplier: Optional[float] = None,
+) -> str:
+    """
+    Create the AccuRT MATERIAL_PROFILE string.
+
+    A multiplier of 1 gives:
+        14 1.00000000e-11
+
+    A multiplier of 2.5 gives:
+        14 2.50000000e-11
+    """
+
+    if fv_multiplier is None:
+        volume_fraction = (
+            REFERENCE_VOLUME_FRACTION
+        )
+    else:
+        volume_fraction = (
+            REFERENCE_VOLUME_FRACTION
+            * fv_multiplier
+        )
+
+    return (
+        f"{AEROSOL_LAYER_NUMBER_MATLAB} "
+        f"{volume_fraction:.8e}"
+    )
+
+
+# =============================================================================
+# IOP helpers
+# =============================================================================
+
+def get_depths(
+    iop,
+) -> np.ndarray:
+
+    if hasattr(iop, "layerDepths"):
+        return np.asarray(
+            iop.layerDepths,
+            dtype=float
+        )
+
+    if hasattr(iop, "depth"):
+        return np.asarray(
+            iop.depth,
+            dtype=float
+        )
+
+    raise AttributeError(
+        "Could not find layerDepths in IOP object."
+    )
+
+
+def get_absorption(
+    iop,
+) -> np.ndarray:
+
+    if hasattr(
+        iop,
+        "absorptionCoefficients"
+    ):
+        return np.asarray(
+            iop.absorptionCoefficients,
+            dtype=float
+        )
+
+    if hasattr(iop, "absorption"):
+        return np.asarray(
+            iop.absorption,
+            dtype=float
+        )
+
+    raise AttributeError(
+        "Could not find absorption coefficients "
+        "in IOP object."
+    )
+
+
+def get_scattering(
+    iop,
+) -> np.ndarray:
+
+    if hasattr(
+        iop,
+        "scatteringCoefficients"
+    ):
+        return np.asarray(
+            iop.scatteringCoefficients,
+            dtype=float
+        )
+
+    if hasattr(iop, "scattering"):
+        return np.asarray(
+            iop.scattering,
+            dtype=float
+        )
+
+    raise AttributeError(
+        "Could not find scattering coefficients "
+        "in IOP object."
+    )
+
+
+# =============================================================================
+# AccuRT configuration
+# =============================================================================
+
+def update_aerosols_for_case(
+    clone_config_name: str,
+    fine_mode_fraction_percent: float,
+    relative_humidity_percent: float,
+    fv_multiplier: Optional[float] = None,
+) -> None:
+
+    material_profile = create_material_profile(
+        fv_multiplier
+    )
+
+    # AccuRT expects FMF and RH as fractions.
+    fine_mode_fraction_fraction = (
+        fine_mode_fraction_percent / 100.0
+    )
+
+    relative_humidity_fraction = (
+        relative_humidity_percent / 100.0
+    )
+
+    tags = {
+        "PROFILE_TYPE": "volume_fraction",
+
+        "MATERIAL_PROFILE":
+            material_profile,
+
+        "FINE_MODE_FRACTION":
+            f"{fine_mode_fraction_fraction:.8f}",
+
+        "RELATIVE_HUMIDITY":
+            f"{relative_humidity_fraction:.8f}",
+    }
+
+    print("\nUpdating aerosol configuration")
+    print(
+        "  MATERIAL_PROFILE   =",
+        material_profile
+    )
+    print(
+        "  FINE_MODE_FRACTION =",
+        tags["FINE_MODE_FRACTION"]
+    )
+    print(
+        "  RELATIVE_HUMIDITY  =",
+        tags["RELATIVE_HUMIDITY"]
+    )
+
+    update_material_config(
+        clone_config_name,
+        MATERIAL_AEROSOLS,
+        tags
+    )
+
+
+def aerosol_only_main_tags(
+    case: InputCase,
+) -> Dict[str, str]:
+
+    return {
+        "name": "Main",
+
+        "SOURCE_TYPE":
+            SOURCE_TYPE,
+
+        "SOURCE_ZENITH_ANGLE":
+            "0.0",
+
+        "MATERIALS_INCLUDED_UPPER_SLAB":
+            "aerosols",
+
+        # A lower slab may still be required by AccuRT.
+        "MATERIALS_INCLUDED_LOWER_SLAB":
+            "vacuum",
+
+        "STREAM_UPPER_SLAB_SIZE":
+            "40",
+
+        "DETECTOR_WAVELENGTHS":
+            " ".join(
+                str(w)
+                for w in wavelengths
+            ),
+
+        "DETECTOR_DEPTHS_UPPER_SLAB":
+            "0.0",
+
+        "DETECTOR_AZIMUTH_ANGLES":
+            "0",
+
+        "DETECTOR_POLAR_ANGLES":
+            "0",
+
+        "SAVE_IOPS":
+            "true",
+
+        "SAVE_RADIANCE":
+            "false",
+
+        "SAVE_COSINE_IRRADIANCE":
+            "false",
+
+        "REPEATED_RUN_SIZE":
+            "1",
+    }
+
+
+# =============================================================================
+# AOD calculation
+# =============================================================================
+
+def compute_aod_865_from_iop(
+    iop,
+) -> float:
+
+    absorption = get_absorption(iop)
+    scattering = get_scattering(iop)
+    depths = get_depths(iop)
+
+    # Convert MATLAB-style layer number to Python index.
+    layer_idx = (
+        AEROSOL_LAYER_NUMBER_MATLAB - 1
+    )
+
+    if layer_idx >= len(depths):
+        raise IndexError(
+            f"Aerosol layer index {layer_idx} is outside "
+            f"the available depth array of length "
+            f"{len(depths)}."
+        )
+
+    if layer_idx == 0:
+        raise ValueError(
+            "AOD calculation requires a layer index "
+            "greater than zero so its thickness can "
+            "be calculated."
+        )
+
+    if absorption.shape != scattering.shape:
+        raise ValueError(
+            "Absorption and scattering arrays have "
+            f"different shapes: {absorption.shape} and "
+            f"{scattering.shape}"
+        )
+
+    if absorption.ndim == 2:
+
+        if layer_idx >= absorption.shape[0]:
+            raise IndexError(
+                f"Aerosol layer index {layer_idx} is "
+                "outside the IOP array."
+            )
+
+        # Only wavelength is 865 nm, so the final
+        # wavelength index corresponds to 865 nm.
+        abs_val = float(
+            absorption[layer_idx, -1]
+        )
+
+        sca_val = float(
+            scattering[layer_idx, -1]
+        )
+
+    elif absorption.ndim == 1:
+
+        if layer_idx >= absorption.shape[0]:
+            raise IndexError(
+                f"Aerosol layer index {layer_idx} is "
+                "outside the IOP array."
+            )
+
+        abs_val = float(
+            absorption[layer_idx]
+        )
+
+        sca_val = float(
+            scattering[layer_idx]
+        )
+
+    else:
+        raise ValueError(
+            "Unexpected absorption-array shape: "
+            f"{absorption.shape}"
+        )
+
+    thickness = float(
+        depths[layer_idx]
+        - depths[layer_idx - 1]
+    )
+
+    if (
+        not np.isfinite(thickness)
+        or thickness <= 0.0
+    ):
+        raise ValueError(
+            f"Invalid aerosol layer thickness: "
+            f"{thickness}"
+        )
+
+    extinction_coefficient = (
+        abs_val + sca_val
+    )
+
+    aod_865 = (
+        extinction_coefficient
+        * thickness
+    )
+
+    return float(aod_865)
+
+
+def calculate_volume_fraction_from_iop(
+    iop,
+    target_aod_865: float,
+):
+    aod_reference = (
+        compute_aod_865_from_iop(iop)
+    )
+
+    if (
+        not np.isfinite(aod_reference)
+        or aod_reference <= 0.0
+    ):
+        raise ValueError(
+            f"Invalid reference AOD: "
+            f"{aod_reference}"
+        )
+
+    fv_multiplier = (
+        target_aod_865
+        / aod_reference
+    )
+
+    calibrated_volume_fraction = (
+        REFERENCE_VOLUME_FRACTION
+        * fv_multiplier
+    )
+
+    material_profile = (
+        create_material_profile(
+            fv_multiplier
+        )
+    )
+
+    print("\n--- AOD calibration ---")
+    print(
+        "target_aod_865            =",
+        target_aod_865
+    )
+    print(
+        "aerosol_layer             =",
+        AEROSOL_LAYER_NUMBER_MATLAB
+    )
+    print(
+        "reference_aod_865         =",
+        aod_reference
+    )
+    print(
+        "fv_multiplier             =",
+        fv_multiplier
+    )
+    print(
+        "calibrated_volume_fraction=",
+        calibrated_volume_fraction
+    )
+    print(
+        "MATERIAL_PROFILE          =",
+        material_profile
+    )
+    print("-------------------------\n")
+
+    return (
+        float(fv_multiplier),
+        float(aod_reference),
+        float(calibrated_volume_fraction),
+    )
+
+
+# =============================================================================
+# Calibration run
+# =============================================================================
+
+def run_aerosol_calibration_case(
+    case: InputCase,
+):
+    clone_config_name = clone(
+        template_config_name,
+        (
+            f"_case_{case.case_number}"
+            "_AEROSOL_CALIBRATION"
+        )
+    )
+
+    update_main_config(
+        clone_config_name,
+        aerosol_only_main_tags(case)
+    )
+
+    # First run uses the reference volume fraction.
+    update_aerosols_for_case(
+        clone_config_name=clone_config_name,
+        fine_mode_fraction_percent=(
+            case.fine_mode_fraction_percent
+        ),
+        relative_humidity_percent=(
+            case.relative_humidity_percent
+        ),
+        fv_multiplier=None,
+    )
+
+    run_clone(clone_config_name)
+
+    iop = first_run(
+        read_iops_file(clone_config_name)
+    )
+
+    (
+        fv_multiplier,
+        aod_reference,
+        calibrated_volume_fraction,
+    ) = calculate_volume_fraction_from_iop(
+        iop=iop,
+        target_aod_865=case.target_aod_865
+    )
+
+    return (
+        clone_config_name,
+        fv_multiplier,
+        aod_reference,
+        calibrated_volume_fraction,
+    )
+
+
+# =============================================================================
+# Verification run
+# =============================================================================
+
+def verify_calibrated_case(
+    case: InputCase,
+    fv_multiplier: float,
+):
+    clone_config_name = clone(
+        template_config_name,
+        f"_verify_case_{case.case_number}"
+    )
+
+    update_main_config(
+        clone_config_name,
+        aerosol_only_main_tags(case)
+    )
+
+    # The verification run uses the calibrated
+    # aerosol volume fraction.
+    update_aerosols_for_case(
+        clone_config_name=clone_config_name,
+        fine_mode_fraction_percent=(
+            case.fine_mode_fraction_percent
+        ),
+        relative_humidity_percent=(
+            case.relative_humidity_percent
+        ),
+        fv_multiplier=fv_multiplier,
+    )
+
+    run_clone(clone_config_name)
+
+    iop = first_run(
+        read_iops_file(clone_config_name)
+    )
+
+    simulated_aod = (
+        compute_aod_865_from_iop(iop)
+    )
+
+    percent_error = (
+        100.0
+        * abs(
+            simulated_aod
+            - case.target_aod_865
+        )
+        / case.target_aod_865
+    )
+
+    print("\n--- Verification ---")
+    print(
+        "target_aod_865    =",
+        case.target_aod_865
+    )
+    print(
+        "simulated_aod_865 =",
+        simulated_aod
+    )
+    print(
+        "percent_error     =",
+        percent_error
+    )
+    print("--------------------\n")
+
+    return (
+        clone_config_name,
+        float(simulated_aod),
+        float(percent_error),
+    )
+
+
+# =============================================================================
+# Main
+# =============================================================================
+
+def main():
+
+    cases = load_input_cases(
+        INPUT_FILE
+    )
+
+    results = []
+
+    print(
+        f"\nProcessing {len(cases)} aerosol "
+        f"calibration cases from {INPUT_FILE}"
+    )
+
+    for case in cases:
+
+        print("\n" + "=" * 70)
+        print(
+            f"Case {case.case_number} "
+            f"(source row "
+            f"{case.source_row_number})"
+        )
+        print("=" * 70)
+
+        try:
+            (
+                calibration_clone_name,
+                fv_multiplier,
+                aod_reference,
+                calibrated_volume_fraction,
+            ) = run_aerosol_calibration_case(
+                case
+            )
+
+            (
+                verification_clone_name,
+                simulated_aod,
+                percent_error,
+            ) = verify_calibrated_case(
+                case,
+                fv_multiplier
+            )
+
+            material_profile = (
+                create_material_profile(
+                    fv_multiplier
+                )
+            )
+
+            result = {
+                "case_id":
+                    case.case_number,
+
+                "source_row_number":
+                    case.source_row_number,
+
+                "target_aod_865":
+                    case.target_aod_865,
+
+                "aod_865_at_reference_fv":
+                    aod_reference,
+
+                "simulated_aod_865_after_calibration":
+                    simulated_aod,
+
+                "percent_error":
+                    percent_error,
+
+                "fine_mode_fraction_fraction":
+                    (
+                        case.fine_mode_fraction_percent
+                        / 100.0
+                    ),
+
+                "fine_mode_fraction_percent":
+                    case.fine_mode_fraction_percent,
+
+                "relative_humidity_fraction":
+                    (
+                        case.relative_humidity_percent
+                        / 100.0
+                    ),
+
+                "relative_humidity_percent":
+                    case.relative_humidity_percent,
+
+                "reference_volume_fraction":
+                    REFERENCE_VOLUME_FRACTION,
+
+                "fv_multiplier":
+                    fv_multiplier,
+
+                "calibrated_volume_fraction":
+                    calibrated_volume_fraction,
+
+                "material_profile":
+                    material_profile,
+
+                "clone_name_calibration":
+                    calibration_clone_name,
+
+                "clone_name_verification":
+                    verification_clone_name,
+
+                "status":
+                    "success",
+            }
+
+        except Exception as error:
+
+            error_message = (
+                f"{type(error).__name__}: "
+                f"{error}"
+            )
+
+            print(
+                f"ERROR in case "
+                f"{case.case_number}: "
+                f"{error_message}"
+            )
+
+            result = {
+                "case_id":
+                    case.case_number,
+
+                "source_row_number":
+                    case.source_row_number,
+
+                "target_aod_865":
+                    case.target_aod_865,
+
+                "aod_865_at_reference_fv":
+                    np.nan,
+
+                "simulated_aod_865_after_calibration":
+                    np.nan,
+
+                "percent_error":
+                    np.nan,
+
+                "fine_mode_fraction_fraction":
+                    (
+                        case.fine_mode_fraction_percent
+                        / 100.0
+                    ),
+
+                "fine_mode_fraction_percent":
+                    case.fine_mode_fraction_percent,
+
+                "relative_humidity_fraction":
+                    (
+                        case.relative_humidity_percent
+                        / 100.0
+                    ),
+
+                "relative_humidity_percent":
+                    case.relative_humidity_percent,
+
+                "reference_volume_fraction":
+                    REFERENCE_VOLUME_FRACTION,
+
+                "fv_multiplier":
+                    np.nan,
+
+                "calibrated_volume_fraction":
+                    np.nan,
+
+                "material_profile":
+                    "",
+
+                "clone_name_calibration":
+                    "",
+
+                "clone_name_verification":
+                    "",
+
+                "status":
+                    f"failed: {error_message}",
+            }
+
+        results.append(result)
+
+        # Save after each case so progress is retained
+        # if the program stops before completion.
+        output_df = pd.DataFrame(results)
+
+        output_df.to_csv(
+            OUTPUT_CSV,
+            index=False
+        )
+
+        success_count = int(
+            (
+                output_df["status"]
+                == "success"
+            ).sum()
+        )
+
+        failure_count = (
+            len(output_df)
+            - success_count
+        )
+
+        print(
+            f"Progress saved to {OUTPUT_CSV}"
+        )
+        print(
+            f"Completed: {len(output_df)}/"
+            f"{len(cases)}"
+        )
+        print(
+            f"Successful: {success_count}"
+        )
+        print(
+            f"Failed: {failure_count}"
+        )
+
+    final_df = pd.DataFrame(results)
+
+    print("\n" + "=" * 70)
+    print(
+        "Aerosol calibration and verification complete"
+    )
+    print(
+        f"Input file: {INPUT_FILE}"
+    )
+    print(
+        f"Cases processed: {len(final_df)}"
+    )
+
+    if not final_df.empty:
+
+        final_success_count = int(
+            (
+                final_df["status"]
+                == "success"
+            ).sum()
+        )
+
+        final_failure_count = (
+            len(final_df)
+            - final_success_count
+        )
+
+        print(
+            f"Successful cases: "
+            f"{final_success_count}"
+        )
+        print(
+            f"Failed cases: "
+            f"{final_failure_count}"
+        )
+
+    print(
+        f"Output file: {OUTPUT_CSV}"
+    )
+    print("=" * 70)
+
+
+if __name__ == "__main__":
+    main()
