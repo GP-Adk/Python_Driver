@@ -75,13 +75,13 @@ AEROSOL_LAYER_NUMBER_MATLAB = 14
 REFERENCE_VOLUME_FRACTION = 1.0e-11
 
 # Zero-based input columns.
-# Column 12 = AOD865
+# Column 12 = AOD862
 # Column 14 = FMF
 # Column 15 = RH
 # Column 16 = chlorophyll
 # Column 17 = mineral
 # Column 18 = CDOM
-AOD_865_COLUMN = 11
+AOD_862_COLUMN = 11
 FMF_COLUMN = 13
 RH_COLUMN = 14
 CHL_COLUMN = 15
@@ -199,7 +199,7 @@ def read_input_cases(input_file):
         )
 
     required_column = max(
-        AOD_865_COLUMN,
+        AOD_862_COLUMN,
         FMF_COLUMN,
         RH_COLUMN,
         CHL_COLUMN,
@@ -231,7 +231,7 @@ def read_input_cases(input_file):
         case = {
             "case_id": global_case_id,
             "source_row_number": global_case_id,
-            "target_aod_865": float(row[AOD_865_COLUMN]),
+            "target_aod_862": float(row[AOD_862_COLUMN]),
             "fine_mode_fraction_percent": fmf_percent,
             "relative_humidity_percent": float(row[RH_COLUMN]),
             "water_case_id": global_case_id,
@@ -258,9 +258,9 @@ def read_input_cases(input_file):
                     )
                 )
 
-        if case["target_aod_865"] <= 0.0:
+        if case["target_aod_862"] <= 0.0:
             raise ValueError(
-                "AOD865 must be positive in input row {0}.".format(
+                "AOD862 must be positive in input row {0}.".format(
                     row_index + 1
                 )
             )
@@ -370,7 +370,7 @@ def read_iops_file(clone_config_name):
     return read_IOPs(str(iop_path))
 
 
-def compute_aod_865_from_iop(iop):
+def compute_aod_862_from_iop(iop):
     absorption = get_absorption(iop)
     scattering = get_scattering(iop)
     depths = get_depths(iop)
@@ -431,9 +431,9 @@ def compute_aod_865_from_iop(iop):
             "Invalid aerosol layer thickness: {0}".format(thickness)
         )
 
-    aod_865 = (abs_value + sca_value) * thickness
+    aod_862 = (abs_value + sca_value) * thickness
 
-    return float(aod_865)
+    return float(aod_862)
 
 
 # ==================================================
@@ -556,7 +556,7 @@ def aerosol_calibration_main_tags():
 
         "STREAM_UPPER_SLAB_SIZE": "40",
 
-        "DETECTOR_WAVELENGTHS": "865",
+        "DETECTOR_WAVELENGTHS": "862",
 
         "DETECTOR_DEPTHS_UPPER_SLAB": "0.0",
         "DETECTOR_AZIMUTH_ANGLES": "nan",
@@ -687,7 +687,7 @@ def run_reference_aerosol_case(case_row):
         read_iops_file(clone_config_name)
     )
 
-    reference_aod = compute_aod_865_from_iop(iop)
+    reference_aod = compute_aod_862_from_iop(iop)
 
     if not np.isfinite(reference_aod) or reference_aod <= 0.0:
         raise ValueError(
@@ -705,7 +705,7 @@ def run_reference_aerosol_case(case_row):
 
     return {
         "reference_clone": clone_config_name,
-        "reference_aod_865": reference_aod,
+        "reference_aod_862": reference_aod,
         "fv_multiplier": fv_multiplier,
         "calibrated_volume_fraction":
             calibrated_volume_fraction,
@@ -724,17 +724,17 @@ def calibrate_one_case(case_row):
     return {
         "case_id": int(case_row["case_id"]),
         "source_row_number": int(case_row["source_row_number"]),
-        "target_aod_865": float(case_row["target_aod_865"]),
+        "target_aod_862": float(case_row["target_aod_862"]),
         "fine_mode_fraction_percent": float(
             case_row["fine_mode_fraction_percent"]
         ),
         "relative_humidity_percent": float(
             case_row["relative_humidity_percent"]
         ),
-        "reference_aod_865": reference_result["reference_aod_865"],
+        "reference_aod_862": reference_result["reference_aod_862"],
         # These are intentionally not evaluated because the separate
         # verification run has been removed.
-        "simulated_aod_865_after_calibration": np.nan,
+        "simulated_aod_862_after_calibration": np.nan,
         "percent_error": np.nan,
         "fv_multiplier": reference_result["fv_multiplier"],
         "calibrated_volume_fraction": reference_result[
